@@ -1338,15 +1338,15 @@ def create_r_plot(
                 )
             if verbose:
                 print("R script execution failed.")
-                if result.stdout.strip():
+                if (result.stdout or "").strip():
                     print("R STDOUT:\n", result.stdout)
-                if result.stderr.strip():
+                if (result.stderr or "").strip():
                     print("R STDERR:\n", result.stderr)
             return False
         else:
             if verbose:
                 print("R script executed successfully.")
-                if result.stdout.strip():
+                if (result.stdout or "").strip():
                     print("R STDOUT:\n", result.stdout)
 
     except FileNotFoundError:
