@@ -85,6 +85,20 @@ run_rmsx(
 )
 ```
 
+To plot elapsed time in nanoseconds and distances in ångströms, pass
+`plot_time_unit="ns", plot_distance_unit="angstrom"` to `run_rmsx`,
+`all_chain_rmsx`, or `run_rmsx_flipbook`. Choose `"ps"` or `"ns"` for time
+and `"angstrom"` or `"nm"` for distance. The CLI accepts the same choices,
+for example `--plot-time-unit ns --plot-distance-unit angstrom`.
+
+When you choose a time unit, the RMSD trace starts at zero at the first
+analyzed frame. Heatmap slices divide the analyzed duration evenly. Set
+`manual_length_ns` to rescale the time axes to a known duration. The default
+heatmap shows ns, the RMSD panel shows frame numbers, and distances use Å. These options
+affect plots only. RMSD timestamps in the CSV are in ps, and linear distances
+in the analysis CSVs and Flipbook are in Å, including for GROMACS inputs.
+When log scaling is enabled, plots show `log1p` of the distance in the selected unit.
+
 You can optionally mask intrinsically disordered or unstable regions from the clipping range by passing raw MDAnalysis selections:
 
 ```python

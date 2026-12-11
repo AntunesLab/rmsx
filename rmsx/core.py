@@ -1209,6 +1209,21 @@ def calculate_rmsf(
 
 
 
+def _normalize_plot_units(time_unit, distance_unit):
+    if isinstance(time_unit, str):
+        time_unit = time_unit.strip().lower()
+    if time_unit not in (None, "ps", "ns"):
+        raise ValueError("plot_time_unit must be 'ps' or 'ns'.")
+
+    if isinstance(distance_unit, str):
+        distance_unit = distance_unit.strip().lower()
+        if distance_unit in ("å", "ångström"):
+            distance_unit = "angstrom"
+    if distance_unit not in (None, "angstrom", "nm"):
+        raise ValueError("plot_distance_unit must be 'angstrom' (Å) or 'nm'.")
+    return time_unit, distance_unit
+
+
 def create_r_plot(
         rmsx_csv,
         rmsd_csv,
@@ -1223,11 +1238,15 @@ def create_r_plot(
         custom_fill_label="",
         verbose=True,
         window_check=False,
+        plot_time_unit=None,
+        plot_distance_unit=None,
+        manual_length_ns=None,
 ):
     """
     Run the R script to generate RMSX plots and display the first image.
     Returns True if a plot image was found/displayed, else False.
     """
+    plot_time_unit, plot_distance_unit = _normalize_plot_units(plot_time_unit, plot_distance_unit)
     interpolate_str   = 'TRUE' if interpolate else 'FALSE'
     triple_str        = 'TRUE' if triple else 'FALSE'
     log_transform_str = 'TRUE' if log_transform else 'FALSE'
@@ -1310,7 +1329,10 @@ def create_r_plot(
             "" if max_val is None else str(max_val),
             log_transform_str,
             custom_fill_label,
-            window_check_str
+            window_check_str,
+            plot_time_unit or "",
+            plot_distance_unit or "",
+            "" if manual_length_ns is None else str(manual_length_ns),
         ]
 
         if verbose:
@@ -1623,6 +1645,8 @@ def run_rmsx(
         mask=None,
         _defer_mask_clipping=False,
         _allow_fully_masked=False,
+        plot_time_unit=None,
+        plot_distance_unit=None,
 ):
     """
     Run the RMSX analysis on a specified trajectory range.
@@ -1633,10 +1657,16 @@ def run_rmsx(
          Optional custom label to override the default fill label in the plot.
     - window_check : bool
         If True, tell the R script to use the stacked RMSD + per-slice mean + heatmap layout.
-
+    - plot_time_unit : {"ps", "ns"}, optional
+        Plot elapsed time from the first analyzed frame. By default the heatmap
+        uses ns and the per-frame RMSD panel uses frame numbers.
+    - plot_distance_unit : {"angstrom", "nm"}, optional
+        Distance unit for plots (default Å). CSVs and Flipbook data use the
+        original analysis units. Log scaling follows distance conversion.
 
     (Other parameters remain as documented previously.)
     """
+    plot_time_unit, plot_distance_unit = _normalize_plot_units(plot_time_unit, plot_distance_unit)
     maybe_print_citation_notice()
     initialize_environment(verbose=verbose)
 
@@ -1830,7 +1860,10 @@ def run_rmsx(
             verbose=verbose,
             log_transform=log_transform,
             window_check=window_check,
-            custom_fill_label=custom_fill_label  # Passing the custom label
+            custom_fill_label=custom_fill_label,
+            plot_time_unit=plot_time_unit,
+            plot_distance_unit=plot_distance_unit,
+            manual_length_ns=manual_length_ns,
         )
     else:
         if verbose:
@@ -1854,7 +1887,8 @@ def all_chain_rmsx(topology_file, trajectory_file, output_dir=None, num_slices=N
                    rscript_executable='Rscript', verbose=True, interpolate=False, triple=False, overwrite=False,
                    palette='viridis', start_frame=0, end_frame=None, sync_color_scale=False,
                    analysis_type="protein", manual_length_ns=None, summary_n=3, log_transform=False, full_backbone=False,
-                   window_check=False, custom_fill_label="", mask=None):
+                   window_check=False, custom_fill_label="", mask=None,
+                   plot_time_unit=None, plot_distance_unit=None):
     """
     Perform RMSX analysis for all chains in the topology file.
 
@@ -1862,7 +1896,10 @@ def all_chain_rmsx(topology_file, trajectory_file, output_dir=None, num_slices=N
     -----------
     - custom_fill_label : str
          Optional custom label to override the default fill label in the plots.
+    - plot_time_unit, plot_distance_unit
+         Units for each chain's plots, as in run_rmsx.
     """
+    plot_time_unit, plot_distance_unit = _normalize_plot_units(plot_time_unit, plot_distance_unit)
     maybe_print_citation_notice()
     mask_is_active = has_masked_residues(mask)
     if output_dir is None:
@@ -1936,6 +1973,8 @@ def all_chain_rmsx(topology_file, trajectory_file, output_dir=None, num_slices=N
             full_backbone=full_backbone,
             window_check=window_check,
             custom_fill_label=custom_fill_label,  # Passing the custom label
+            plot_time_unit=plot_time_unit,
+            plot_distance_unit=plot_distance_unit,
             mask=mask,
             _defer_mask_clipping=mask_is_active,
             _allow_fully_masked=mask_is_active,
@@ -1982,13 +2021,14 @@ def all_chain_rmsx(topology_file, trajectory_file, output_dir=None, num_slices=N
         if verbose:
             print(f"Single-chain analysis completed. Using directory: {combined_dir}")
 
-    if mask_is_active and csv_paths:
+    if sync_color_scale and not mask_is_active and csv_paths:
         if verbose:
-            if sync_color_scale:
-                print("Generating final masked plots with a fixed color scale...")
-            else:
-                print("Generating final masked plots...")
+            print("\nComputing global RMSX min and max across all chains...")
+        global_min, global_max = compute_global_rmsx_min_max(csv_paths)
+        if verbose:
+            print(f"Global RMSX range = [{global_min:.3f}, {global_max:.3f}]")
 
+    if (mask_is_active or sync_color_scale) and csv_paths:
         for csv_path in csv_paths:
             csv_dir = Path(csv_path).parent
             rmsd_csv = csv_dir / "rmsd.csv"
@@ -2006,32 +2046,10 @@ def all_chain_rmsx(topology_file, trajectory_file, output_dir=None, num_slices=N
                 verbose=verbose,
                 log_transform=log_transform,
                 custom_fill_label=custom_fill_label,
-            )
-    elif sync_color_scale and csv_paths:
-        if verbose:
-            print("\nComputing global RMSX min and max across all chains...")
-        global_min, global_max = compute_global_rmsx_min_max(csv_paths)
-        if verbose:
-            print(f"Global RMSX range = [{global_min:.3f}, {global_max:.3f}]")
-            print("Generating final plots with a fixed color scale...")
-
-        for csv_path in csv_paths:
-            csv_dir = Path(csv_path).parent
-            rmsd_csv = csv_dir / "rmsd.csv"
-            rmsf_csv = csv_dir / "rmsf.csv"
-            create_r_plot(
-                rmsx_csv=str(csv_path),
-                rmsd_csv=str(rmsd_csv),
-                rmsf_csv=str(rmsf_csv),
-                rscript_executable=rscript_executable,
-                interpolate=interpolate,
-                triple=triple,
-                palette=palette,
-                min_val=global_min,
-                max_val=global_max,
-                verbose=verbose,
-                log_transform=log_transform,
-                custom_fill_label=custom_fill_label  # Passing the custom label
+                window_check=window_check,
+                plot_time_unit=plot_time_unit,
+                plot_distance_unit=plot_distance_unit,
+                manual_length_ns=manual_length_ns,
             )
 
     return combined_dir
@@ -2158,6 +2176,8 @@ def run_rmsx_flipbook(
         molstar_height=720,
         molstar_camera_mode="orthographic",
         molstar_orientation="portrait",
+        plot_time_unit=None,
+        plot_distance_unit=None,
 ):
     """
     Run RMSX analysis and generate a FlipBook visualization, syncing the color scale
@@ -2169,6 +2189,8 @@ def run_rmsx_flipbook(
          Optional custom label to override the default fill label in the plots.
     - extra_commands : str or list of str, optional
          Additional ChimeraX commands to append to the default FlipBook commands.
+    - plot_time_unit, plot_distance_unit
+         Units for the RMSX, RMSD and RMSF plots, as in run_rmsx.
 
     This function calls the all_chain_rmsx wrapper (which now accepts custom_fill_label)
     and then passes the combined directory to run_flipbook for visualization.
@@ -2194,6 +2216,8 @@ def run_rmsx_flipbook(
         log_transform=log_transform,
         full_backbone=full_backbone,  # <---- MODIFIED
         custom_fill_label=custom_fill_label,  # Propagate the custom label
+        plot_time_unit=plot_time_unit,
+        plot_distance_unit=plot_distance_unit,
         mask=mask,
     )
     result = run_flipbook(
