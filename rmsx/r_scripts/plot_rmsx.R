@@ -34,11 +34,12 @@ suppressPackageStartupMessages({
 # args: 1 csv_path, 2 rmsd_csv, 3 rmsf_csv, 4 interpolate(T/F), 5 triple(T/F),
 #       6 palette, 7 manual_min ("" or num), 8 manual_max ("" or num),
 #       9 log_transform (T/F), 10 custom_fill_label ("" or text)
-#       11 window_check (T/F; optional, default FALSE)         # NEW
+#       11 window_check (T/F), 12 plot_time_unit (ns/ps), 13 plot_distance_unit
+#       (angstrom/nm), 14 manual_length_ns (optional duration for the physical time axis)
 parse_args <- function() {
   args <- commandArgs(trailingOnly = TRUE)
   if (length(args) < 6) {
-    stop("Usage: plot_rmsx.R <rmsx_csv> <rmsd_csv> <rmsf_csv> <interpolate TRUE|FALSE> <triple TRUE|FALSE> <palette> [min] [max] [log TRUE|FALSE] [fill_label] [window_check TRUE|FALSE]",
+    stop("Usage: plot_rmsx.R <rmsx_csv> <rmsd_csv> <rmsf_csv> <interpolate TRUE|FALSE> <triple TRUE|FALSE> <palette> [min] [max] [log TRUE|FALSE] [fill_label] [window_check TRUE|FALSE] [ns|ps] [angstrom|nm] [manual_length_ns]",
          call. = FALSE)
   }
   
@@ -59,7 +60,10 @@ parse_args <- function() {
     manual_max = manual_max,
     log_transform = log_transform,
     custom_fill_label = custom_fill_label,
-    window_check = window_check   # NEW
+    window_check = window_check,
+    plot_time_unit = if (length(args) >= 12 && nzchar(args[12])) match.arg(args[12], c("ns", "ps")) else "",
+    plot_distance_unit = if (length(args) >= 13 && nzchar(args[13])) match.arg(args[13], c("angstrom", "nm")) else "",
+    manual_length_ns = if (length(args) >= 14 && nzchar(args[14])) as.numeric(args[14]) else NA_real_
   )
 }
 
@@ -115,8 +119,46 @@ ensure_pattern_support <- function(mask_data) {
 }
 
 # ---- plotting helpers ------------------------------------------------------------------
+plot_times <- function(csv_path, rmsd, time_unit, manual_length_ns) {
+  # The CSV filename records a rounded duration in ns. For an explicit time axis,
+  # prefer the precise MDAnalysis timestamps (ps), relative to the analyzed start.
+  elapsed_ps <- numeric()
+  if (nzchar(time_unit) && "Time" %in% names(rmsd) && length(rmsd$Time) && all(is.finite(rmsd$Time)) &&
+      all(diff(rmsd$Time) >= 0)) {
+    elapsed_ps <- rmsd$Time - rmsd$Time[1]
+  }
+  observed_ns <- tail(elapsed_ps, 1) / 1000
+  if (nzchar(time_unit) && is.finite(manual_length_ns)) {
+    duration_ns <- manual_length_ns
+  } else if (length(observed_ns)) {
+    duration_ns <- observed_ns
+  } else {
+    parts <- strsplit(basename(csv_path), "_", fixed = TRUE)[[1]]
+    duration_ns <- suppressWarnings(as.numeric(parts[length(parts) - 1]))
+    if (length(duration_ns) != 1L || !is.finite(duration_ns)) {
+      stop("Could not parse simulation time from filename: ", basename(csv_path))
+    }
+  }
+
+  duration <- if (time_unit == "ps") duration_ns * 1000 else duration_ns
+  time_points <- NULL
+  if (nzchar(time_unit) && !is.null(rmsd)) {
+    time_points <- if (length(observed_ns) && observed_ns > 0) {
+      elapsed_ps / tail(elapsed_ps, 1) * duration
+    } else {
+      seq(0, duration, length.out = nrow(rmsd))
+    }
+  }
+  list(duration = duration, time_points = time_points)
+}
+
+rmsx_in_nm <- function(values, log_transform) {
+  if (log_transform) log1p(expm1(values) / 10) else values / 10
+}
+
 plot_rmsx <- function(rmsx_long, interpolate, palette, step_size, sim_len,
-                      manual_min, manual_max, log_transform = FALSE, custom_fill_label = "") {
+                      manual_min, manual_max, log_transform = FALSE, custom_fill_label = "",
+                      time_label = "ns", distance_label = "Å", explicit_distance = FALSE) {
   
   fill_scale <- if (!is.na(manual_min) && !is.na(manual_max)) {
     scale_fill_viridis(option = palette, limits = c(manual_min, manual_max))
@@ -127,18 +169,24 @@ plot_rmsx <- function(rmsx_long, interpolate, palette, step_size, sim_len,
   fill_label <- if (nzchar(custom_fill_label)) {
     custom_fill_label
   } else if (isTRUE(log_transform)) {
-    "Log-\nScaled\nRMSX"
+    if (explicit_distance) sprintf("log1p(RMSX (%s))", distance_label) else "Log-\nScaled\nRMSX"
   } else {
-    "RMSX (Å)"
+    sprintf("RMSX (%s)", distance_label)
   }
   
+  # A raster cannot infer the physical width from a single slice center.
+  heatmap_layer <- if (step_size > 0 && step_size == sim_len) {
+    geom_tile(width = step_size)
+  } else {
+    geom_raster(interpolate = interpolate)
+  }
   base_plot <- ggplot(rmsx_long, aes(Time_Point, Residue, fill = RMSF)) +
-    geom_raster(interpolate = interpolate) +
+    heatmap_layer +
     fill_scale +
     coord_cartesian(xlim = c(0, sim_len)) +
     theme_minimal() +
     theme(legend.position = "left") +
-    labs(x = "Time (ns)", y = "Residue (Index)", fill = fill_label)
+    labs(x = sprintf("Time (%s)", time_label), y = "Residue (Index)", fill = fill_label)
 
   if ("Masked" %in% names(rmsx_long) && any(rmsx_long$Masked, na.rm = TRUE)) {
     masked_tiles <- rmsx_long %>% filter(Masked)
@@ -165,19 +213,24 @@ plot_rmsx <- function(rmsx_long, interpolate, palette, step_size, sim_len,
   base_plot
 }
 
-plot_rmsd <- function(rmsd) {
-  ggplot(rmsd, aes(x = Frame, y = RMSD)) +
+plot_rmsd <- function(rmsd, time_unit, distance_label, sim_len) {
+  x_axis <- if (nzchar(time_unit)) aes(x = Time_Point, y = RMSD) else aes(x = Frame, y = RMSD)
+  p <- ggplot(rmsd, x_axis) +
     geom_line() +
     theme_minimal() +
-    labs(x = "", y = "RMSD (Å)", title = "")
+    labs(x = "", y = sprintf("RMSD (%s)", distance_label), title = "")
+  if (nzchar(time_unit)) {
+    p <- p + coord_cartesian(xlim = c(0, sim_len)) + labs(x = sprintf("Time (%s)", time_unit))
+  }
+  p
 }
 
-plot_rmsf <- function(rmsf_whole_traj) {
+plot_rmsf <- function(rmsf_whole_traj, distance_label) {
   ggplot(rmsf_whole_traj, aes(x = ResidueID, y = RMSF)) +
     geom_line() +
     theme_minimal() +
     coord_flip() +
-    labs(x = "", y = "RMSF (Å)")
+    labs(x = "", y = sprintf("RMSF (%s)", distance_label))
 }
 
 plot_triple <- function(rmsx_plot, rmsd_plot, rmsf_plot) {
@@ -197,7 +250,7 @@ plot_triple <- function(rmsx_plot, rmsd_plot, rmsf_plot) {
 # ---- NEW: per-slice mean RMSX plot -----------------------------------------------------
 # Given the long-format RMSX (one row per residue × time),
 # compute the mean across residues for each time point and plot it as a line.
-plot_rmsx_mean <- function(rmsx_long) {
+plot_rmsx_mean <- function(rmsx_long, y_label) {
   mean_df <- rmsx_long %>%
     group_by(Time_Point) %>%
     summarise(Mean_RMSX = mean(RMSF, na.rm = TRUE), .groups = "drop")
@@ -205,43 +258,31 @@ plot_rmsx_mean <- function(rmsx_long) {
   ggplot(mean_df, aes(x = Time_Point, y = Mean_RMSX)) +
     geom_line() +
     theme_minimal() +
-    labs(x = "", y = "Mean RMSX")
+    labs(x = "", y = y_label)
 }
 
 # ---- NEW: compute slice-mean RMSD aligned to RMSX slices ------------
 
 compute_mean_rmsd_per_slice <- function(rmsd, num_slices, sim_len) {
-  if (num_slices <= 0 || sim_len <= 0) {
-    stop("compute_mean_rmsd_per_slice(): num_slices and sim_len must be positive.")
-  }
-  
-  # Use "Time" in ps if available, otherwise spread frames evenly over [0, sim_len]
-  if ("Time" %in% names(rmsd) && all(is.finite(rmsd$Time))) {
-    t_ns <- rmsd$Time / 1000.0
-  } else {
-    n <- nrow(rmsd)
-    if (n <= 1) {
-      t_ns <- rep(0, n)
-    } else {
-      t_ns <- seq(0, sim_len, length.out = n)
-    }
-  }
-  
-  df <- rmsd %>%
-    mutate(Time_ns = t_ns)
-  
   step <- sim_len / num_slices
-  
-  df <- df %>%
-    mutate(
-      Slice = floor(Time_ns / step) + 1L,
-      Slice = pmin(Slice, num_slices)
-    )
-  
-  slice_df <- df %>%
+  if ("Time_Point" %in% names(rmsd) || step == 0) {
+    # Python forms equal-frame windows, even when timestamps are unevenly spaced.
+    slices <- floor((seq_len(nrow(rmsd)) - 1) * num_slices / nrow(rmsd)) + 1L
+  } else {
+    # Original window-check behavior for CSVs plotted with default time units.
+    if ("Time" %in% names(rmsd) && all(is.finite(rmsd$Time))) {
+      t_ns <- rmsd$Time / 1000.0
+    } else {
+      t_ns <- seq(0, sim_len, length.out = nrow(rmsd))
+    }
+    slices <- pmin(floor(t_ns / step) + 1L, num_slices)
+  }
+
+  slice_df <- rmsd %>%
+    mutate(Slice = slices) %>%
     group_by(Slice) %>%
     summarise(
-      Slice_center = (Slice - 0.5) * step,
+      Slice_center = (first(Slice) - 0.5) * step,
       Mean_RMSD    = mean(RMSD, na.rm = TRUE),
       .groups = "drop"
     )
@@ -252,14 +293,14 @@ compute_mean_rmsd_per_slice <- function(rmsd, num_slices, sim_len) {
 # ---- NEW: slice-mean RMSD plot, aligned to RMSX slices --------------
 # Given the RMSD time series and the RMSX time grid (sim_len, num_slices),
 # compute mean RMSD per slice and plot it vs slice-center time (ns).
-plot_rmsd_sliced <- function(rmsd, num_slices, sim_len) {
+plot_rmsd_sliced <- function(rmsd, num_slices, sim_len, y_label) {
   slice_df <- compute_mean_rmsd_per_slice(rmsd, num_slices, sim_len)
   
   ggplot(slice_df, aes(x = Slice_center, y = Mean_RMSD)) +
     geom_line() +                         # line only, no points
     theme_minimal() +
     coord_cartesian(xlim = c(0, sim_len)) +
-    labs(x = "", y = "Mean RMSD")
+    labs(x = "", y = y_label)
 }
 
 # ---- NEW: stacked RMSD + slice-mean RMSD + mean RMSX + heatmap -----------
@@ -318,21 +359,11 @@ save_plot <- function(plot_obj, csv_path, id) {
 }
 
 # ---- per-chain processing --------------------------------------------------------------
-process_data_by_chain_id <- function(rmsx_raw, id, csv_path, interpolate, palette,
-                                     manual_min, manual_max, log_transform, custom_fill_label) {
+process_data_by_chain_id <- function(rmsx_raw, id, args, sim_len, time_label, distance_label) {
   rmsx <- rmsx_raw %>%
     filter(ChainID == id) %>%
     select(-ChainID)
   
-  filename <- basename(csv_path)
-  parts <- stringr::str_split(filename, "_", simplify = TRUE)
-  simulation_time <- suppressWarnings(as.numeric(parts[ncol(parts) - 1]))
-  if (!is.finite(simulation_time)) {
-    stop("Could not parse simulation time from filename: ", filename)
-  }
-  message("Simulation time = ", simulation_time)
-  
-  sim_len <- simulation_time
   num_time_points <- ncol(rmsx) - 1
   if (num_time_points <= 0) stop("No time-slice columns found in CSV for ChainID ", id)
   
@@ -343,7 +374,7 @@ process_data_by_chain_id <- function(rmsx_raw, id, csv_path, interpolate, palett
   rmsx_long <- tidyr::pivot_longer(rmsx, cols = -Residue, names_to = "Time_Point", values_to = "RMSF")
   rmsx_long$Time_Point <- as.numeric(rmsx_long$Time_Point)
 
-  mask_data <- load_mask_metadata(csv_path)
+  mask_data <- load_mask_metadata(args$csv_path)
   if (!is.null(mask_data)) {
     mask_chain <- mask_data %>%
       filter(ChainID == as.character(id)) %>%
@@ -361,8 +392,10 @@ process_data_by_chain_id <- function(rmsx_raw, id, csv_path, interpolate, palett
   
   # Return both the heatmap, the long data, and the time grid info
   list(
-    heatmap         = plot_rmsx(rmsx_long, interpolate, palette, step_size, sim_len,
-                                manual_min, manual_max, log_transform, custom_fill_label),
+    heatmap         = plot_rmsx(rmsx_long, args$interpolate, args$palette, step_size, sim_len,
+                                args$manual_min, args$manual_max, args$log_transform,
+                                args$custom_fill_label, time_label, distance_label,
+                                nzchar(args$plot_distance_unit)),
     long            = rmsx_long,
     sim_len         = sim_len,
     num_time_points = num_time_points,
@@ -654,30 +687,61 @@ main <- function() {
   if (isTRUE(args$log_transform)) {
     message("Log transform requested: assuming CSV already contains log-scaled values.")
   }
+
+  rmsd_data <- NULL
+  if (args$triple || (nzchar(args$plot_time_unit) && file.exists(args$rmsd))) {
+    rmsd_data <- readr::read_csv(args$rmsd, show_col_types = FALSE)
+  }
+  times <- plot_times(args$csv_path, rmsd_data, args$plot_time_unit, args$manual_length_ns)
+  time_label <- if (nzchar(args$plot_time_unit)) args$plot_time_unit else "ns"
+  message("Simulation time = ", times$duration, " ", time_label)
+  if (args$triple) {
+    rmsd_data$Time_Point <- times$time_points
+    rmsf_data <- readr::read_csv(args$rmsf, show_col_types = FALSE)
+  }
+
+  distance_label <- if (args$plot_distance_unit == "nm") "nm" else "Å"
+  if (args$plot_distance_unit == "nm") {
+    # Canonical distances are Å, including RMSX before its optional log1p transform.
+    rmsx_raw <- rmsx_raw %>% mutate(across(-c(ResidueID, ChainID),
+      ~ rmsx_in_nm(.x, args$log_transform)))
+    args$manual_min <- rmsx_in_nm(args$manual_min, args$log_transform)
+    args$manual_max <- rmsx_in_nm(args$manual_max, args$log_transform)
+    if (args$triple) {
+      rmsd_data$RMSD <- rmsd_data$RMSD / 10
+      rmsf_data$RMSF <- rmsf_data$RMSF / 10
+    }
+  }
   
   for (id in unique(rmsx_raw$ChainID)) {
-    res <- process_data_by_chain_id(
-      rmsx_raw, id, args$csv_path,
-      args$interpolate, args$palette,
-      args$manual_min, args$manual_max,
-      args$log_transform, args$custom_fill_label
-    )
+    res <- process_data_by_chain_id(rmsx_raw, id, args, times$duration, time_label, distance_label)
     rmsx_plot <- res$heatmap
     rmsx_long <- res$long
     
     if (isTRUE(args$triple)) {
-      rmsd_data <- readr::read_csv(args$rmsd, show_col_types = FALSE)
-      rmsf_data <- readr::read_csv(args$rmsf, show_col_types = FALSE)
-      
+      rmsd_plot <- plot_rmsd(rmsd_data, args$plot_time_unit, distance_label, times$duration)
       if (isTRUE(args$window_check)) {
         # NEW: stacked RMSD + slice-mean RMSD + mean RMSX + heatmap (no RMSF)
-        rmsd_plot        <- plot_rmsd(rmsd_data)
+        rmsd_label <- "Mean RMSD"
+        rmsx_label <- "Mean RMSX"
+        if (nzchar(args$plot_distance_unit)) {
+          rmsd_label <- sprintf("Mean RMSD (%s)", distance_label)
+          rmsx_label <- if (args$log_transform) {
+            sprintf("Mean log1p(RMSX (%s))", distance_label)
+          } else {
+            sprintf("Mean RMSX (%s)", distance_label)
+          }
+        }
         rmsd_sliced_plot <- plot_rmsd_sliced(
           rmsd        = rmsd_data,
           num_slices  = res$num_time_points,
-          sim_len     = res$sim_len
+          sim_len     = res$sim_len,
+          y_label     = rmsd_label
         )
-        rmsx_mean_plot   <- plot_rmsx_mean(rmsx_long)
+        rmsx_mean_plot <- plot_rmsx_mean(rmsx_long, rmsx_label)
+        if (nzchar(args$plot_time_unit)) {
+          rmsx_mean_plot <- rmsx_mean_plot + coord_cartesian(xlim = c(0, times$duration))
+        }
         
         stacked_plot <- plot_stacked_rmsd_mean_rmsx_heatmap(
           rmsd_plot,
@@ -696,7 +760,7 @@ main <- function() {
         )
       } else {
         # Original triple layout (RMSD + RMSX heatmap + RMSF)
-        triple_plot <- plot_triple(rmsx_plot, plot_rmsd(rmsd_data), plot_rmsf(rmsf_data))
+        triple_plot <- plot_triple(rmsx_plot, rmsd_plot, plot_rmsf(rmsf_data, distance_label))
         save_plot(triple_plot, args$csv_path, id)   # overwrites heatmap filename
       }
     } else {
@@ -705,4 +769,4 @@ main <- function() {
   }
 }
 
-invisible(main())
+if (sys.nframe() == 0L) invisible(main())

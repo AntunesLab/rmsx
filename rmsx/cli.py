@@ -47,6 +47,10 @@ def build_parser(prog: str = "rmsx") -> argparse.ArgumentParser:
     p.add_argument("--analysis_type", choices=["protein","dna","rna","generic"], default=None)
     p.add_argument("--summary_n", type=int, default=None)
     p.add_argument("--manual_length_ns", type=float, default=None)
+    p.add_argument("--plot-time-unit", "--plot_time_unit", type=str.lower, choices=["ps", "ns"],
+                   help="Show elapsed trajectory time in this unit on plots.")
+    p.add_argument("--plot-distance-unit", "--plot_distance_unit", type=str.lower, choices=["angstrom", "nm"],
+                   help="Display RMSX, RMSD and RMSF in this unit on plots.")
     p.add_argument("--custom_fill_label", default=None)
     p.add_argument("--rscript", dest="rscript_executable", default=None, help="Path to Rscript")
 
@@ -101,6 +105,8 @@ def main(argv=None, prog: str = "rmsx") -> None:
     if args.analysis_type is not None:     kw["analysis_type"] = args.analysis_type
     if args.summary_n is not None:         kw["summary_n"] = args.summary_n
     if args.manual_length_ns is not None:  kw["manual_length_ns"] = args.manual_length_ns
+    if args.plot_time_unit is not None:    kw["plot_time_unit"] = args.plot_time_unit
+    if args.plot_distance_unit is not None: kw["plot_distance_unit"] = args.plot_distance_unit
     if args.log_transform is not None:     kw["log_transform"] = args.log_transform
     if args.custom_fill_label is not None: kw["custom_fill_label"] = args.custom_fill_label
 
